@@ -1,20 +1,32 @@
 #!/usr/bin/env python3
-"""Sweep New Orleans City Council agendas (current + future) for keywords.
+"""Sweep New Orleans City Council meetings (current date forward) for keywords.
+
+The current date is read fresh at the start of every run (dt.date.today())
+and is the floor for everything below - nothing before it is in scope.
 
 Covers BOTH publishing systems (see references/data-sources.md):
-  1. council.nola.gov RSS calendar -> meeting pages -> Granicus agenda HTML
-     and /getattachment PDF/Word attachments. This is the ONLY source for
-     committee agendas (Criminal Justice, Governmental Affairs, Joint
-     Utility/Telecom, Quality of Life, Budget, etc.).
+  1. Granicus archive (cityofno.granicus.com ViewPublisher, view 42) ->
+     every upcoming and archived meeting with its agenda (and, for past
+     meetings, minutes) document. This is the ONLY source for committee
+     agendas (Criminal Justice, Governmental Affairs, Joint Utility/Telecom,
+     Quality of Life, Budget, etc.). The council.nola.gov RSS calendar this
+     script used before stopped serving RSS in fall 2026.
   2. Legistar API (cityofno) -> regular-meeting agenda PDFs + item JSON.
      Hits here are merged into the matching calendar meeting by date so
      regular meetings aren't double-reported.
-  3. Legistar Matters -> legislation matching keywords, scheduled or not
-     (pending only by default; --include-resolved for passed/withdrawn).
+  3. Legistar Matters -> pending legislation matching keywords, merged into
+     a meeting's hits ONLY when that matter is actually calendared for a
+     meeting today or later (MatterAgendaDate >= today). Matters with no
+     current-or-future meeting date attached are not reported standalone -
+     pass --show-pending-legislation to also dump the full pending-matters
+     list (useful for debugging, noisy for routine runs since most of it
+     is old/dormant).
 
-Output is concise, matches-only markdown. Use --json FILE to also write
-structured match data (for calendaring/alerting), --verbose for the full
-per-meeting listing.
+Output is concise, matches-only markdown: meetings from today forward that
+have a keyword hit, whether from their own agenda text or from pending
+legislation calendared onto them. Use --json FILE to also write structured
+match data (for calendaring/alerting), --verbose for the full per-meeting
+listing.
 """
 import argparse
 import datetime as dt
@@ -22,19 +34,49 @@ import email.utils
 import html
 import io
 import json
+import os
 import re
+import subprocess
 import sys
 import urllib.parse
 import urllib.request
+import zoneinfo
 
 try:
     from pypdf import PdfReader
 except ImportError:
     PdfReader = None
 
+
+def _bootstrap_pypdf():
+    """Regular-meeting agendas are PDFs, so a run without pypdf silently
+    misses them. System pip is externally managed on this machine, so keep a
+    private venv beside the skill and re-exec into it."""
+    if PdfReader is not None or os.environ.get("NOLA_SWEEP_NO_BOOTSTRAP"):
+        return
+    venv = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), ".venv")
+    py = os.path.join(venv, "bin", "python")
+    try:
+        if not os.path.exists(py):
+            subprocess.run([sys.executable, "-m", "venv", venv], check=True,
+                           stdout=subprocess.DEVNULL)
+        subprocess.run([py, "-m", "pip", "-q", "install", "pypdf"], check=True,
+                       stdout=subprocess.DEVNULL)
+    except Exception as e:
+        print(f"warning: could not set up pypdf venv ({e})", file=sys.stderr)
+        return
+    os.environ["NOLA_SWEEP_NO_BOOTSTRAP"] = "1"
+    os.execv(py, [py, os.path.abspath(__file__)] + sys.argv[1:])
+
 UA = {"User-Agent": "Mozilla/5.0 (CouncilWatch agenda sweep)"}
 LEGISTAR = "https://webapi.legistar.com/v1/cityofno"
-RSS_URL = "https://council.nola.gov/meetings/?rss=events"
+GRANICUS = "https://cityofno.granicus.com/"
+GRANICUS_LIST = GRANICUS + "ViewPublisher.php?view_id=42"
+CENTRAL = zoneinfo.ZoneInfo("America/Chicago")
+# The Granicus view also carries bodies that are not the City Council.
+NON_COUNCIL = re.compile(
+    r"planning commission|landmarks commission|civil service|nuisance hearing|"
+    r"board of zoning|vieux carr", re.I)
 
 DEFAULT_KEYWORDS = [
     "drone", "uav", "suas", "unmanned",
@@ -102,52 +144,71 @@ def merge_hits(into, new):
 
 
 def calendar_meetings(lookback_days, horizon_days):
-    """Parse the RSS calendar into meeting dicts within the window."""
-    xml = fetch(RSS_URL).decode("utf-8", "ignore")
+    """Parse the Granicus meeting list into meeting dicts within the window.
+
+    Each table row is one meeting: name, "Weekday, Month D, YYYY - H:MM AM"
+    (local time) and, once published, AgendaViewer / MinutesViewer links.
+    Upcoming meetings link by event_id, archived ones by clip_id.
+    """
+    page = fetch(GRANICUS_LIST, timeout=90).decode("utf-8", "ignore")
     today = dt.date.today()
     lo, hi = today - dt.timedelta(days=lookback_days), today + dt.timedelta(days=horizon_days)
-    rows = []
-    for item in re.findall(r"<item>(.*?)</item>", xml, re.S):
-        title_m = re.search(r"<title><!\[CDATA\[(.*?)\]\]>", item)
-        pub_m = re.search(r"<pubDate>(.*?)</pubDate>", item)
-        link_m = re.search(r"<link><!\[CDATA\[(.*?)\]\]>", item)
-        if not (title_m and pub_m and link_m):
-            continue  # malformed/unexpected item shape - skip rather than crash the sweep
-        when = email.utils.parsedate_to_datetime(pub_m.group(1))  # meeting start, GMT
-        if lo <= when.date() <= hi:
-            title = re.sub(r"\s+", " ", title_m.group(1)).strip()
-            rows.append({"date": when.date(), "start_utc": when.isoformat(),
-                         "title": title, "url": link_m.group(1).replace("?feed=events", ""),
-                         "hits": {}, "sources": []})
-    return sorted(rows, key=lambda r: r["date"])
+    rows = {}
+    for row in re.findall(r"<tr[^>]*>(.*?)</tr>", page, re.S):
+        text = strip_html(row).strip()
+        m = re.search(r"([A-Z][a-z]+ \d{1,2}, \d{4})\s*-\s*(\d{1,2}:\d{2} [AP]M)", text)
+        if not m:
+            continue
+        try:
+            when = dt.datetime.strptime(" ".join(m.groups()), "%B %d, %Y %I:%M %p")
+        except ValueError:
+            continue
+        if not (lo <= when.date() <= hi):
+            continue
+        title = re.sub(r"^Meeting,\s*", "", text.split(" Date,")[0]).strip()
+        if NON_COUNCIL.search(title):
+            continue
+        links = sorted({html.unescape(l) for l in re.findall(
+            r"((?:AgendaViewer|MinutesViewer)\.php\?[^\"'> ]+)", row)})
+        agenda = [GRANICUS + l for l in links if l.startswith("Agenda")]
+        minutes = [GRANICUS + l for l in links if l.startswith("Minutes")]
+        mtg = {"date": when.date(),
+               "start_utc": when.replace(tzinfo=CENTRAL).astimezone(dt.timezone.utc).isoformat(),
+               "title": title, "url": (agenda or [GRANICUS_LIST])[0],
+               "docs": agenda + minutes, "hits": {}, "sources": []}
+        # The list shows some meetings twice (a bare placeholder row plus the
+        # row carrying the agenda); keep the one with documents.
+        key = (when.date(), agenda[0] if agenda else when.time())
+        dup = next((k for k, r in rows.items()
+                    if k[0] == when.date() and "City Council" in r["title"]
+                    and "City Council" in title and bool(r["docs"]) != bool(mtg["docs"])), None)
+        if dup is not None:
+            if rows[dup]["docs"]:
+                continue
+            del rows[dup]
+        rows[key] = mtg
+    return sorted(rows.values(), key=lambda r: (r["date"], r["start_utc"]))
 
 
-def meeting_agenda_texts(page_url):
-    """Return (texts, unpublished, errors) for one meeting page."""
-    page = fetch(page_url).decode("utf-8", "ignore")
+def meeting_agenda_texts(mtg):
+    """Return (texts, unpublished, errors) for one meeting's Granicus docs."""
     texts, errors = [], []
-    # hrefs are often UNQUOTED on this site; match both forms.
-    for url in set(re.findall(
-            r"href=[\"']?(https://cityofno\.granicus\.com/GeneratedAgendaViewer\.php[^\"' >]+)", page)):
+    for url in mtg["docs"]:
+        label = "minutes" if "MinutesViewer" in url else "agenda"
         try:
-            texts.append(("granicus agenda", strip_html(fetch(url).decode("utf-8", "ignore"))))
+            data = fetch(url, timeout=90)
         except Exception as e:
-            errors.append(f"granicus fetch failed: {e}")
-    for path in set(re.findall(r"href=[\"']?(/getattachment/[a-f0-9-]+/file)", page)):
-        try:
-            data = fetch("https://council.nola.gov" + path)
-        except Exception as e:
-            errors.append(f"attachment fetch failed: {e}")
+            errors.append(f"{label} fetch failed: {e}")
             continue
         if data[:4] == b"%PDF":
             t = pdf_text(data)
             if t is None:
-                errors.append("PDF attachment skipped: pypdf not installed")
+                errors.append(f"{label} PDF skipped: pypdf not installed")
             else:
-                texts.append(("attachment pdf", t))
+                texts.append((label, t))
         else:
-            texts.append(("attachment", data.decode("utf-8", "ignore")))
-    unpublished = not texts
+            texts.append((label, strip_html(data.decode("utf-8", "ignore"))))
+    unpublished = not texts and not errors
     return texts, unpublished, errors
 
 
@@ -186,12 +247,19 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--keywords", nargs="+", default=DEFAULT_KEYWORDS)
     ap.add_argument("--extra-keywords", nargs="+", default=[])
-    ap.add_argument("--lookback-days", type=int, default=1)
+    ap.add_argument("--lookback-days", type=int, default=0,
+                    help="days before today to still include (default: 0 - today forward only)")
     ap.add_argument("--horizon-days", type=int, default=120)
     ap.add_argument("--matters-since", default=None,
-                    help="YYYY-MM-DD floor for legislation search (default: 18 months ago)")
+                    help="YYYY-MM-DD floor for legislation search (default: 18 months ago); "
+                         "this only controls which matters are checked for calendaring onto a "
+                         "today-or-later meeting, not standalone reporting")
     ap.add_argument("--include-resolved", action="store_true",
-                    help="also list passed/withdrawn legislation")
+                    help="also match passed/withdrawn legislation when calendaring onto meetings")
+    ap.add_argument("--show-pending-legislation", action="store_true",
+                    help="also print/JSON the full pending-legislation list, including matters "
+                         "with no current-or-future meeting date (off by default: noisy, mostly "
+                         "old/dormant items with no bearing on today forward)")
     ap.add_argument("--json", metavar="FILE", help="write structured matches to FILE")
     ap.add_argument("--verbose", action="store_true",
                     help="list every meeting checked, not just matches")
@@ -201,20 +269,29 @@ def main():
     patterns = [(k, keyword_pattern(k)) for k in keywords]
     since = args.matters_since or (dt.date.today() - dt.timedelta(days=548)).isoformat()
 
+    _bootstrap_pypdf()
     if PdfReader is None:
         print("warning: pypdf not installed - PDF agendas skipped (pip install pypdf)",
               file=sys.stderr)
 
     # --- Sweep all calendar meetings (committees + regular + hearings) ---
     meetings = calendar_meetings(args.lookback_days, args.horizon_days)
+    if not meetings:
+        # An empty list means the source broke, not that the calendar is clear.
+        print("warning: Granicus meeting list returned no meetings in the window - "
+              "the page layout may have changed (see references/data-sources.md)",
+              file=sys.stderr)
     searched = unpublished = 0
     for mtg in meetings:
         try:
-            texts, unpub, errors = meeting_agenda_texts(mtg["url"])
+            texts, unpub, errors = meeting_agenda_texts(mtg)
         except Exception as e:
             mtg["error"] = str(e)
             continue
         mtg["errors"] = errors
+        if errors and not texts:
+            mtg["error"] = "; ".join(errors)
+            continue
         if unpub:
             unpublished += 1
             mtg["unpublished"] = True
@@ -230,7 +307,7 @@ def main():
     # both land on the same date (a single dict entry would silently drop one).
     by_date = {}
     for m in meetings:
-        if "Regular" in m["title"] or "Budget" in m["title"]:
+        if "City Council" in m["title"] or "Budget" in m["title"]:
             by_date.setdefault(m["date"], []).append(m)
     for ev in legistar_events(args.lookback_days, args.horizon_days):
         date = dt.date.fromisoformat(ev["EventDate"][:10])
@@ -298,11 +375,16 @@ def main():
                 mtg["sources"].append("legislation")
 
     matched = sorted((m for m in meetings if m["hits"]), key=lambda m: m["date"])
+    matters_calendared = {key for m in meetings for key in m["hits"]
+                           if key.startswith("legislation:")}
+    matters_uncalendared = [(m, kws) for m, kws in matters
+                             if f"legislation:{m.get('MatterFile')}" not in matters_calendared]
 
-    # --- Report (matches only unless --verbose) ---
+    # --- Report: meetings from today forward only (matches only unless --verbose) ---
     today = dt.date.today().isoformat()
-    print(f"# NOLA agenda sweep {today} - "
-          f"{len(matched)} meeting match(es), {len(matters)} legislation match(es)")
+    since_note = (f"{(dt.date.today() - dt.timedelta(days=args.lookback_days)).isoformat()} forward"
+                  if args.lookback_days else f"{today} forward")
+    print(f"# NOLA agenda sweep {since_note} - {len(matched)} meeting match(es)")
     print(f"({searched} published agendas searched incl. committees; "
           f"{unpublished} upcoming meetings have no agenda yet)\n")
 
@@ -312,16 +394,17 @@ def main():
             print(f"- **{m['date']} {m['title']}** <{m['url']}>")
             for kw, snips in m["hits"].items():
                 print(f"    - [{kw}] ...{snips[0][:220]}...")
-    if matters:
-        print("\n## Matching legislation (pending)" if not args.include_resolved
-              else "\n## Matching legislation")
-        for m, kws in matters:
+    else:
+        print("No matches on any meeting in the window.")
+
+    if args.show_pending_legislation and matters_uncalendared:
+        print("\n## Pending legislation not yet calendared onto a today-or-later meeting"
+              " (informational only, not part of the meeting-match count)")
+        for m, kws in matters_uncalendared:
             title = re.sub(r"\s+", " ", (m.get("MatterTitle") or ""))
             print(f"- {m.get('MatterFile')} | {m.get('MatterStatusName')} | "
                   f"last agenda {(m.get('MatterAgendaDate') or 'n/a')[:10]} | [{', '.join(sorted(kws))}]")
             print(f"    {title[:200]}")
-    if not matched and not matters:
-        print("No matches on any published agenda or in pending legislation.")
 
     if args.verbose:
         print("\n## All meetings checked")
@@ -339,13 +422,14 @@ def main():
                 {"date": m["date"].isoformat(), "start_utc": m["start_utc"],
                  "title": m["title"], "url": m["url"], "hits": m["hits"]}
                 for m in matched],
-            "legislation_matches": [
+        }
+        if args.show_pending_legislation:
+            out["pending_legislation_uncalendared"] = [
                 {"file": m.get("MatterFile"), "status": m.get("MatterStatusName"),
                  "last_agenda": (m.get("MatterAgendaDate") or "")[:10] or None,
                  "keywords": sorted(kws),
                  "title": re.sub(r"\s+", " ", (m.get("MatterTitle") or ""))}
-                for m, kws in matters],
-        }
+                for m, kws in matters_uncalendared]
         with open(args.json, "w") as f:
             json.dump(out, f, indent=2)
         print(f"\n(structured matches written to {args.json})")
